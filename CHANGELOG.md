@@ -33,7 +33,18 @@ All notable changes to this project are documented in this file.
   read is forbidden the controller now checks that it can list VirtualMachines in
   `spec.targetNamespace` instead. A forbidden read of the Namespace object itself
   no longer reports `TargetNamespaceReady=False` once that check has passed.
-
+- **Nodes without an IP address when no cloud controller manager runs**: with
+  `cloudProviderName: external` (needed for the `harvester://` provider ID) the
+  kubelet publishes only its host name and leaves the IP addresses of its Node
+  to a cloud controller manager. Where the Harvester cloud provider is not
+  deployed, for example because the identity is limited to a namespace and
+  cannot create the provider's own identity, nodes had no `InternalIP`:
+  host-network pods had no `hostIP`/`podIP` and the metrics server could not
+  reach the kubelet (`kubectl top`, autoscaling). When the provider initializes
+  a workload node (provider ID, uninitialized taint) it now also publishes the
+  VM's addresses, from the interfaces of the VM definition as reported by the
+  guest agent, if the node has no IP address. Existing IP addresses are never
+  changed.
 
 ## [v0.10.1] - 2026-07-28
 
