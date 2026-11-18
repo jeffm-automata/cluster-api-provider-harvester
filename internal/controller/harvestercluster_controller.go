@@ -302,66 +302,18 @@ func (r *HarvesterClusterReconciler) ReconcileNormal(scope *ClusterScope) (res c
 		return ctrl.Result{RequeueAfter: requeueTimeShort}, err
 	}
 
-	// Set TargetNamespaceReady condition to in progress
-	conditions.Set(scope.HarvesterCluster, v1.Condition{
-		Type:    infrav1.TargetNamespaceReadyCondition,
-		Status:  v1.ConditionFalse,
-		Reason:  "TargetNamespaceChecking",
-		Message: "Checking if target namespace exists",
-	})
-
-	// Check if TargetNamespace exists, if not create it
-	_, err = scope.HarvesterClient.CoreV1().Namespaces().Get(scope.Ctx, scope.HarvesterCluster.Spec.TargetNamespace, v1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			_, err = scope.HarvesterClient.CoreV1().Namespaces().Create(scope.Ctx, &apiv1.Namespace{
-				ObjectMeta: v1.ObjectMeta{
-					Name: scope.HarvesterCluster.Spec.TargetNamespace,
-				},
-			}, v1.CreateOptions{})
-			if err != nil {
-				logger.Error(err, "unable to create TargetNamespace")
-
-				conditions.Set(scope.HarvesterCluster, v1.Condition{
-					Type:    infrav1.TargetNamespaceReadyCondition,
-					Status:  v1.ConditionFalse,
-					Reason:  infrav1.TargetNamespaceNotReadyReason,
-					Message: fmt.Sprintf("Failed to create target namespace: %v", err),
-				})
-			} else {
-				logger.Error(err, "unable to get TargetNamespace in Harvester, problem with the HarvesterClient")
-
-				conditions.Set(scope.HarvesterCluster, v1.Condition{
-					Type:    infrav1.TargetNamespaceReadyCondition,
-					Status:  v1.ConditionFalse,
-					Reason:  infrav1.TargetNamespaceNotReadyReason,
-					Message: fmt.Sprintf("Unable to access target namespace: %v", err),
-				})
-			}
-		} else {
-			logger.Error(err, "unable to get TargetNamespace in Harvester, problem with the HarvesterClient")
-
-			conditions.Set(scope.HarvesterCluster, v1.Condition{
-				Type:    infrav1.TargetNamespaceReadyCondition,
-				Status:  v1.ConditionFalse,
-				Reason:  infrav1.TargetNamespaceNotReadyReason,
-				Message: fmt.Sprintf("Unable to access target namespace: %v", err),
-			})
-		}
-	} else {
-		// Target namespace exists and is accessible
-		conditions.Set(scope.HarvesterCluster, v1.Condition{
-			Type:    infrav1.TargetNamespaceReadyCondition,
-			Status:  v1.ConditionTrue,
-			Reason:  infrav1.TargetNamespaceReadyReason,
-			Message: "Target namespace exists and is accessible",
-		})
-	}
+	reconcileTargetNamespace(scope)
 
 	// Initializing return values
 	res = ctrl.Result{}
 
 	reconcileFailureDomains(scope)
+
+	// The control plane endpoint is provided by the user: no placeholder Service and no
+	// LoadBalancer are created in Harvester, and spec.controlPlaneEndpoint is left untouched.
+	if scope.HarvesterCluster.Spec.LoadBalancerConfig.IPAMType == infrav1.EXTERNAL {
+		return r.reconcileExternalControlPlaneEndpoint(scope)
+	}
 
 	ownedCPHarvesterMachines, err := r.getOwnedCPHarversterMachines(scope)
 	if err != nil {
@@ -543,6 +495,78 @@ func (r *HarvesterClusterReconciler) ReconcileNormal(scope *ClusterScope) (res c
 	return res, err
 }
 
+// reconcileTargetNamespace checks that the target namespace exists in Harvester, creates it when it
+// does not, and reports the outcome in the TargetNamespaceReady condition. It never blocks the
+// reconciliation: a namespace that cannot be used shows up when the first object is created in it.
+func reconcileTargetNamespace(scope *ClusterScope) {
+	logger := log.FromContext(scope.Ctx)
+
+	// Set TargetNamespaceReady condition to in progress
+	conditions.Set(scope.HarvesterCluster, v1.Condition{
+		Type:    infrav1.TargetNamespaceReadyCondition,
+		Status:  v1.ConditionFalse,
+		Reason:  "TargetNamespaceChecking",
+		Message: "Checking if target namespace exists",
+	})
+
+	// Check if TargetNamespace exists, if not create it
+	_, err := scope.HarvesterClient.CoreV1().Namespaces().Get(scope.Ctx, scope.HarvesterCluster.Spec.TargetNamespace, v1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			_, err = scope.HarvesterClient.CoreV1().Namespaces().Create(scope.Ctx, &apiv1.Namespace{
+				ObjectMeta: v1.ObjectMeta{
+					Name: scope.HarvesterCluster.Spec.TargetNamespace,
+				},
+			}, v1.CreateOptions{})
+			if err != nil {
+				logger.Error(err, "unable to create TargetNamespace")
+
+				conditions.Set(scope.HarvesterCluster, v1.Condition{
+					Type:    infrav1.TargetNamespaceReadyCondition,
+					Status:  v1.ConditionFalse,
+					Reason:  infrav1.TargetNamespaceNotReadyReason,
+					Message: fmt.Sprintf("Failed to create target namespace: %v", err),
+				})
+			} else {
+				logger.Error(err, "unable to get TargetNamespace in Harvester, problem with the HarvesterClient")
+
+				conditions.Set(scope.HarvesterCluster, v1.Condition{
+					Type:    infrav1.TargetNamespaceReadyCondition,
+					Status:  v1.ConditionFalse,
+					Reason:  infrav1.TargetNamespaceNotReadyReason,
+					Message: fmt.Sprintf("Unable to access target namespace: %v", err),
+				})
+			}
+		} else if apierrors.IsForbidden(err) && conditions.IsTrue(scope.HarvesterCluster, infrav1.HarvesterConnectionReadyCondition) {
+			// A namespace-scoped identity may not read the Namespace object itself. The
+			// connection check has already listed VirtualMachines in it, so it exists.
+			conditions.Set(scope.HarvesterCluster, v1.Condition{
+				Type:    infrav1.TargetNamespaceReadyCondition,
+				Status:  v1.ConditionTrue,
+				Reason:  infrav1.TargetNamespaceReadyReason,
+				Message: "Target namespace is accessible (the identity may not read the Namespace object itself)",
+			})
+		} else {
+			logger.Error(err, "unable to get TargetNamespace in Harvester, problem with the HarvesterClient")
+
+			conditions.Set(scope.HarvesterCluster, v1.Condition{
+				Type:    infrav1.TargetNamespaceReadyCondition,
+				Status:  v1.ConditionFalse,
+				Reason:  infrav1.TargetNamespaceNotReadyReason,
+				Message: fmt.Sprintf("Unable to access target namespace: %v", err),
+			})
+		}
+	} else {
+		// Target namespace exists and is accessible
+		conditions.Set(scope.HarvesterCluster, v1.Condition{
+			Type:    infrav1.TargetNamespaceReadyCondition,
+			Status:  v1.ConditionTrue,
+			Reason:  infrav1.TargetNamespaceReadyReason,
+			Message: "Target namespace exists and is accessible",
+		})
+	}
+}
+
 func createPlaceholderSVC(lbName string, scope *ClusterScope, lbIP string) error {
 	placeholderSVC := &apiv1.Service{
 		ObjectMeta: v1.ObjectMeta{
@@ -719,6 +743,54 @@ func (r *HarvesterClusterReconciler) ReconcileDelete(scope *ClusterScope) (ctrl.
 	logger := log.FromContext(scope.Ctx)
 	logger.Info("Deleting Harvester Cluster ...", "cluster-name", scope.HarvesterCluster.Name, "cluster-namespace", scope.HarvesterCluster.Namespace)
 
+	// With a user-provided control plane endpoint nothing was created for the load balancer,
+	// and an identity limited to the target namespace may not even ask for those objects.
+	if scope.HarvesterCluster.Spec.LoadBalancerConfig.IPAMType != infrav1.EXTERNAL {
+		res, err := deleteLoadBalancerResources(scope)
+		if err != nil {
+			return res, err
+		}
+	}
+
+	// Delete VM IP pool only if it was created by the controller (not pre-existing).
+	// Pre-existing pools referenced via IPPoolRef are shared resources and must not be deleted.
+	if conditions.IsTrue(scope.HarvesterCluster, infrav1.VMIPPoolCreatedByControllerCondition) {
+		vmPoolName := scope.HarvesterCluster.Spec.VMNetworkConfig.IPPoolRef
+
+		err := scope.HarvesterClient.LoadbalancerV1beta1().IPPools().Delete(
+			scope.Ctx, vmPoolName, v1.DeleteOptions{})
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				logger.Error(err, "unable to delete VM IP Pool in Harvester", "pool", vmPoolName)
+
+				return ctrl.Result{RequeueAfter: requeueTimeLong}, err
+			}
+
+			logger.Info("VM IP Pool not found, skipping ...", "pool", vmPoolName)
+		} else {
+			logger.Info("VM IP Pool deleted (was created by controller)", "pool", vmPoolName)
+		}
+
+		conditions.Delete(scope.HarvesterCluster, infrav1.VMIPPoolCreatedByControllerCondition)
+	} else if scope.HarvesterCluster.Spec.VMNetworkConfig != nil && scope.HarvesterCluster.Spec.VMNetworkConfig.IPPoolRef != "" {
+		logger.Info("Skipping VM IP Pool deletion (pre-existing pool)", "pool", scope.HarvesterCluster.Spec.VMNetworkConfig.IPPoolRef)
+	}
+
+	logger.Info("Removing finalizer from HarvesterCluster ...",
+		"cluster-name", scope.HarvesterCluster.Name,
+		"cluster-namespace", scope.HarvesterCluster.Namespace)
+	// Remove both new and legacy finalizers to handle objects from before the migration.
+	controllerutil.RemoveFinalizer(scope.HarvesterCluster, infrav1.ClusterFinalizerLegacy)
+	controllerutil.RemoveFinalizer(scope.HarvesterCluster, infrav1.ClusterFinalizer)
+
+	return ctrl.Result{}, nil
+}
+
+// deleteLoadBalancerResources deletes what the controller created in Harvester for the control
+// plane load balancer: the LoadBalancer, its placeholder Service and the IP pools generated for it.
+func deleteLoadBalancerResources(scope *ClusterScope) (ctrl.Result, error) {
+	logger := log.FromContext(scope.Ctx)
+
 	err := scope.HarvesterClient.LoadbalancerV1beta1().LoadBalancers(scope.HarvesterCluster.Spec.TargetNamespace).Delete(
 		scope.Ctx,
 		locutil.GenerateRFC1035Name([]string{scope.HarvesterCluster.Namespace, scope.HarvesterCluster.Name, "lb"}),
@@ -771,6 +843,13 @@ func (r *HarvesterClusterReconciler) ReconcileDelete(scope *ClusterScope) (ctrl.
 
 	logger.V(5).Info("Load Balancer Service deleted successfully") //nolint:mnd
 
+	// An IP pool is generated for the load balancer in pool mode only. IP pools are cluster
+	// scoped: an identity limited to the target namespace gets 403 Forbidden, not 404, when it
+	// asks to delete one that does not exist, so do not ask when none can have been created.
+	if scope.HarvesterCluster.Spec.LoadBalancerConfig.IPAMType != infrav1.POOL {
+		return ctrl.Result{}, nil
+	}
+
 	err = scope.HarvesterClient.LoadbalancerV1beta1().IPPools().Delete(
 		scope.Ctx,
 		locutil.GenerateRFC1035Name([]string{scope.HarvesterCluster.Namespace, scope.HarvesterCluster.Name, "ippool"}),
@@ -787,36 +866,53 @@ func (r *HarvesterClusterReconciler) ReconcileDelete(scope *ClusterScope) (ctrl.
 
 	logger.V(5).Info("IP Pool deleted successfully") //nolint:mnd
 
-	// Delete VM IP pool only if it was created by the controller (not pre-existing).
-	// Pre-existing pools referenced via IPPoolRef are shared resources and must not be deleted.
-	if conditions.IsTrue(scope.HarvesterCluster, infrav1.VMIPPoolCreatedByControllerCondition) {
-		vmPoolName := scope.HarvesterCluster.Spec.VMNetworkConfig.IPPoolRef
+	return ctrl.Result{}, nil
+}
 
-		err := scope.HarvesterClient.LoadbalancerV1beta1().IPPools().Delete(
-			scope.Ctx, vmPoolName, v1.DeleteOptions{})
-		if err != nil {
-			if !apierrors.IsNotFound(err) {
-				logger.Error(err, "unable to delete VM IP Pool in Harvester", "pool", vmPoolName)
+// reconcileExternalControlPlaneEndpoint handles a HarvesterCluster whose control plane endpoint
+// is provided by the user (spec.loadBalancerConfig.ipamType "external"). The infrastructure this
+// controller owns for such a cluster is nothing but the optional cloud provider configuration, so
+// the cluster is ready as soon as the endpoint is known. The endpoint is never written here.
+func (r *HarvesterClusterReconciler) reconcileExternalControlPlaneEndpoint(scope *ClusterScope) (ctrl.Result, error) {
+	endpoint := scope.HarvesterCluster.Spec.ControlPlaneEndpoint
+	if endpoint.Host == "" || endpoint.Port <= 0 {
+		// The validating webhook rejects this; reported here as well for objects that bypassed it.
+		scope.HarvesterCluster.Status.Ready = false
 
-				return ctrl.Result{RequeueAfter: requeueTimeLong}, err
-			}
+		conditions.Set(scope.HarvesterCluster, v1.Condition{
+			Type:   infrav1.InfrastructureReadyCondition,
+			Status: v1.ConditionFalse,
+			Reason: infrav1.ControlPlaneEndpointNotSetReason,
+			Message: "spec.controlPlaneEndpoint host and port must be set when spec.loadBalancerConfig.ipamType is " +
+				infrav1.EXTERNAL,
+		})
 
-			logger.Info("VM IP Pool not found, skipping ...", "pool", vmPoolName)
-		} else {
-			logger.Info("VM IP Pool deleted (was created by controller)", "pool", vmPoolName)
-		}
-
-		conditions.Delete(scope.HarvesterCluster, infrav1.VMIPPoolCreatedByControllerCondition)
-	} else if scope.HarvesterCluster.Spec.VMNetworkConfig != nil && scope.HarvesterCluster.Spec.VMNetworkConfig.IPPoolRef != "" {
-		logger.Info("Skipping VM IP Pool deletion (pre-existing pool)", "pool", scope.HarvesterCluster.Spec.VMNetworkConfig.IPPoolRef)
+		return ctrl.Result{}, nil
 	}
 
-	logger.Info("Removing finalizer from HarvesterCluster ...",
-		"cluster-name", scope.HarvesterCluster.Name,
-		"cluster-namespace", scope.HarvesterCluster.Namespace)
-	// Remove both new and legacy finalizers to handle objects from before the migration.
-	controllerutil.RemoveFinalizer(scope.HarvesterCluster, infrav1.ClusterFinalizerLegacy)
-	controllerutil.RemoveFinalizer(scope.HarvesterCluster, infrav1.ClusterFinalizer)
+	err := r.reconcileCloudProviderConfig(scope)
+	if err != nil {
+		return ctrl.Result{RequeueAfter: requeueTimeLong}, err
+	}
+
+	scope.HarvesterCluster.Status.Ready = true
+
+	conditions.Set(scope.HarvesterCluster, v1.Condition{
+		Type:    infrav1.LoadBalancerReadyCondition,
+		Status:  v1.ConditionTrue,
+		Reason:  infrav1.LoadBalancerExternallyManagedReason,
+		Message: "No load balancer is created in Harvester: the control plane endpoint is provided by the user",
+	})
+
+	conditions.Set(scope.HarvesterCluster, v1.Condition{
+		Type:    infrav1.InfrastructureReadyCondition,
+		Status:  v1.ConditionTrue,
+		Reason:  infrav1.InfrastructureReadyReason,
+		Message: "All infrastructure components are ready",
+	})
+
+	// Fleet integration: propagate labels after Turtles import (best-effort, does not block provisioning)
+	r.reconcileFleetIntegration(scope)
 
 	return ctrl.Result{}, nil
 }
@@ -1324,31 +1420,45 @@ func (r *HarvesterClusterReconciler) reconcileHarvesterConfig(ctx context.Contex
 		return &rest.Config{}, err
 	}
 
-	harvesterDeployment, err := hvClient.AppsV1().Deployments(harvesterNamespace).Get(ctx, harvesterDeploymentName, v1.GetOptions{})
+	hvNamespacedClient, err := lbclient.NewForConfig(hvRESTConfig)
 	if err != nil {
-		logger.Error(err, "Harvester deployment not found on target Kubernetes cluster")
+		logger.Error(err, "unable to create Harvester client from restConfig")
 
 		conditions.Set(cluster, v1.Condition{
 			Type:    infrav1.HarvesterConnectionReadyCondition,
 			Status:  v1.ConditionFalse,
 			Reason:  infrav1.HarvesterConnectionFailedReason,
-			Message: fmt.Sprintf("Harvester deployment not found: %v", err),
+			Message: fmt.Sprintf("Failed to create Harvester client: %v", err),
 		})
 
 		return &rest.Config{}, err
 	}
 
-	if !isHarvesterAvailable(harvesterDeployment.Status.Conditions) {
-		logger.Error(err, "harvester cluster is unavailable")
+	namespaceScoped, err := checkHarvesterConnection(ctx, hvClient, hvNamespacedClient, cluster.Spec.TargetNamespace)
+	if err != nil {
+		logger.Error(err, "Harvester connection check failed")
 
 		conditions.Set(cluster, v1.Condition{
 			Type:    infrav1.HarvesterConnectionReadyCondition,
 			Status:  v1.ConditionFalse,
 			Reason:  infrav1.HarvesterConnectionFailedReason,
-			Message: "Harvester cluster is unavailable",
+			Message: err.Error(),
 		})
 
-		return &rest.Config{}, errors.New("harvester cluster is unavailable")
+		return &rest.Config{}, err
+	}
+
+	if namespaceScoped {
+		// Set HarvesterConnectionReady condition to true: the identity is valid for the target namespace
+		conditions.Set(cluster, v1.Condition{
+			Type:   infrav1.HarvesterConnectionReadyCondition,
+			Status: v1.ConditionTrue,
+			Reason: infrav1.HarvesterConnectionReadyReason,
+			Message: "Successfully connected and authenticated to Harvester API with an identity scoped to namespace " +
+				cluster.Spec.TargetNamespace,
+		})
+
+		return hvRESTConfig, nil
 	}
 
 	// Set HarvesterConnectionReady condition to true
@@ -1581,6 +1691,44 @@ func (r *HarvesterClusterReconciler) findObjectsForSecret(ctx context.Context, s
 	}
 
 	return requests
+}
+
+// checkHarvesterConnection verifies that the identity can reach and use the Harvester API.
+//
+// The health of Harvester itself is read from the harvester-system/harvester Deployment. An
+// identity that is limited to its own namespace (a tenant ServiceAccount, or a Rancher project
+// member reaching Harvester through the Rancher proxy) may not read that namespace: the API server
+// then answers Forbidden, which already proves that it is reachable and that the credentials
+// authenticate. In that case the check falls back to listing VirtualMachines in the target
+// namespace, the one thing every identity usable by this provider must be allowed to do, and
+// reports the identity as namespace scoped.
+func checkHarvesterConnection(
+	ctx context.Context,
+	kubeClient kubeclient.Interface,
+	hvClient lbclient.Interface,
+	targetNamespace string,
+) (namespaceScoped bool, err error) {
+	harvesterDeployment, err := kubeClient.AppsV1().Deployments(harvesterNamespace).Get(ctx, harvesterDeploymentName, v1.GetOptions{})
+	if err == nil {
+		if !isHarvesterAvailable(harvesterDeployment.Status.Conditions) {
+			return false, errors.New("harvester cluster is unavailable")
+		}
+
+		return false, nil
+	}
+
+	if !apierrors.IsForbidden(err) {
+		return false, errors.Wrap(err, "Harvester deployment not found")
+	}
+
+	_, listErr := hvClient.KubevirtV1().VirtualMachines(targetNamespace).List(ctx, v1.ListOptions{Limit: 1})
+	if listErr != nil {
+		return false, errors.Wrapf(listErr,
+			"the identity may neither read the Harvester deployment (%v) nor list VirtualMachines in namespace %s",
+			err, targetNamespace)
+	}
+
+	return true, nil
 }
 
 // isHarvesterAvailable is a function that parses all conditions for the Available type and Status == True.

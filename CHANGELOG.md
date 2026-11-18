@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **User-provided control plane endpoint** (`spec.loadBalancerConfig.ipamType:
+  external`): no placeholder Service and no LoadBalancer are created in
+  Harvester, `spec.controlPlaneEndpoint` (then required) is used as set and is
+  never overwritten, and the HarvesterCluster is ready as soon as it is
+  reconciled. For control planes that bring their own address (kube-vip on the
+  control plane nodes, an existing load balancer, a DNS name), and for
+  identities that may not create Harvester load balancers. `dhcp` and `pool`
+  behave as before: the load balancer address replaces whatever was set.
+
 ### Fixed
 
 - **Machines stuck in Provisioning with the v1beta2 contract**: the CRDs
@@ -14,6 +25,15 @@ All notable changes to this project are documented in this file.
   mirrored from `status.ready` where the status is patched, as the
   HarvesterCluster already did; existing stuck machines recover on their next
   reconcile.
+- **Namespace-scoped Harvester identities are accepted**: the HarvesterCluster
+  controller began every reconcile by reading the `harvester-system/harvester`
+  Deployment. An identity limited to its own namespace (a ServiceAccount with a
+  Role there, or a Rancher project member reaching Harvester through the Rancher
+  proxy) is forbidden to do that, so the cluster never became ready. When that
+  read is forbidden the controller now checks that it can list VirtualMachines in
+  `spec.targetNamespace` instead. A forbidden read of the Namespace object itself
+  no longer reports `TargetNamespaceReady=False` once that check has passed.
+
 
 ## [v0.10.1] - 2026-07-28
 
