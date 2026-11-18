@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Nodes without addresses when no cloud controller manager runs**: with
+  `cloudProviderName: external` (needed for the `harvester://` provider ID) the
+  kubelet leaves `status.addresses` of its Node to a cloud controller manager.
+  Where the Harvester cloud provider is not deployed, for example because the
+  identity is limited to a namespace and cannot create the provider's own
+  identity, nodes had no address and `kubectl logs`, `exec` and `top` failed.
+  When the provider initializes a workload node (provider ID, uninitialized
+  taint) it now also publishes the VM's addresses, from the interfaces of the
+  VM definition as reported by the guest agent, if the node has none. Existing
+  addresses are never changed.
+
 ## [v0.10.1] - 2026-07-28
 
 ### Fixed
