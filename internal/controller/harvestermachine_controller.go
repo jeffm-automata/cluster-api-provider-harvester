@@ -87,7 +87,22 @@ const (
 	hvAnnotationSSH        = "harvesterhci.io/sshNames"
 	hvAnnotationImageID    = "harvesterhci.io/imageId"
 	requeueDelay           = 10 * time.Second
+
+	// vmAnnotationRemovedPVCs names the volumes Harvester deletes together with a VM
+	// (harvester/pkg/util RemovedPVCsAnnotationKey: the annotation the Harvester UI and the
+	// Harvester node driver set). Without it Harvester keeps the volumes of a deleted VM.
+	vmAnnotationRemovedPVCs = "harvesterhci.io/removedPersistentVolumeClaims"
+	// deleteRequeueDelay is how long to wait before looking again whether a VM that is
+	// being deleted has gone. Harvester is a remote cluster: there is no watch on the VM.
+	deleteRequeueDelay = 5 * time.Second
+	// etcdMemberRemovalTimeout bounds the one attempt to remove the etcd member of a control
+	// plane machine. The controller has one worker: without a bound, a workload cluster that
+	// does not answer holds up every other HarvesterMachine.
+	etcdMemberRemovalTimeout = 20 * time.Second
 )
+
+// removeEtcdMember is locutil.RemoveEtcdMember; a variable so that tests can observe it.
+var removeEtcdMember = locutil.RemoveEtcdMember
 
 var (
 	machineInitializationProvisioned = infrav1.Initialization{
@@ -1612,6 +1627,11 @@ func (r *HarvesterMachineReconciler) releaseVMIP(hvScope *Scope) {
 // blocking replacement nodes from joining the cluster.
 // Errors are logged as warnings but do not block deletion.
 //
+// It is called once per machine, before the deletion of its VM is requested, and not at
+// all when the whole cluster is being deleted: every member goes then, there is no
+// replacement node, and the control plane provider skips its own member removal for the
+// same reason. The attempt is bounded by etcdMemberRemovalTimeout.
+//
 //nolint:funcorder
 func (r *HarvesterMachineReconciler) removeEtcdMemberIfControlPlane(hvScope *Scope) {
 	logger := hvScope.Logger
@@ -1630,7 +1650,73 @@ func (r *HarvesterMachineReconciler) removeEtcdMemberIfControlPlane(hvScope *Sco
 	}
 
 	caphvmetrics.EtcdMemberRemoveTotal.Inc()
-	locutil.RemoveEtcdMember(hvScope.Ctx, *logger, workloadConfig, hvScope.HarvesterMachine.Name)
+
+	ctx, cancel := context.WithTimeout(hvScope.Ctx, etcdMemberRemovalTimeout)
+	defer cancel()
+
+	// The dial and every request of the client are bounded as well: a control plane
+	// endpoint that no longer routes does not return an error by itself.
+	workloadConfig.Timeout = etcdMemberRemovalTimeout
+
+	removeEtcdMember(ctx, *logger, workloadConfig, hvScope.HarvesterMachine.Name)
+}
+
+// markVolumesForRemoval asks Harvester to delete the volumes of the VM together with the VM,
+// by naming them in the annotation Harvester reads when a VM is removed. Only volumes this
+// controller created for the machine (<machine>-disk-...) are named. Best effort: when the
+// annotation cannot be set, the volumes are deleted by name after the VM has gone, as before.
+//
+//nolint:funcorder
+func (r *HarvesterMachineReconciler) markVolumesForRemoval(hvScope *Scope, vm *kubevirtv1.VirtualMachine) {
+	logger := hvScope.Logger
+
+	names := machineVolumeClaimNames(vm, hvScope.HarvesterMachine.Name)
+	if len(names) == 0 {
+		return
+	}
+
+	wanted := strings.Join(names, ",")
+	if vm.Annotations[vmAnnotationRemovedPVCs] == wanted {
+		return
+	}
+
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{"annotations": map[string]string{vmAnnotationRemovedPVCs: wanted}},
+	})
+	if err != nil {
+		logger.Info("Warning: unable to build the volume removal annotation", "error", err)
+
+		return
+	}
+
+	_, err = hvScope.HarvesterClient.KubevirtV1().VirtualMachines(vm.Namespace).Patch(
+		hvScope.Ctx, vm.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		logger.Info("Warning: unable to mark the volumes of the VM for removal, they are deleted after the VM has gone",
+			"error", err)
+
+		return
+	}
+
+	logger.Info("Volumes are deleted by Harvester together with the VM", "volumes", wanted)
+}
+
+// machineVolumeClaimNames returns the claims of the VM that this controller created for the machine.
+func machineVolumeClaimNames(vm *kubevirtv1.VirtualMachine, machineName string) []string {
+	if vm.Spec.Template == nil {
+		return nil
+	}
+
+	var names []string
+
+	for i := range vm.Spec.Template.Spec.Volumes {
+		claim := vm.Spec.Template.Spec.Volumes[i].PersistentVolumeClaim
+		if claim != nil && strings.HasPrefix(claim.ClaimName, machineName+"-disk-") {
+			names = append(names, claim.ClaimName)
+		}
+	}
+
+	return names
 }
 
 // ReconcileDelete deletes a HarvesterMachine with all its dependencies.
@@ -1657,9 +1743,6 @@ func (r *HarvesterMachineReconciler) ReconcileDelete(hvScope Scope) (res ctrl.Re
 
 	// Release allocated IP back to pool before deletion
 	r.releaseVMIP(&hvScope)
-
-	// Remove etcd member from workload cluster before VM deletion (control-plane only)
-	r.removeEtcdMemberIfControlPlane(&hvScope)
 
 	err := hvScope.HarvesterClient.CoreV1().Secrets(hvScope.HarvesterCluster.Spec.TargetNamespace).Delete(
 		hvScope.Ctx, hvScope.HarvesterMachine.Name+"-cloud-init", metav1.DeleteOptions{})
@@ -1693,7 +1776,24 @@ func (r *HarvesterMachineReconciler) ReconcileDelete(hvScope Scope) (res ctrl.Re
 	} else {
 		logger.V(5).Info("found VM: " + vm.Namespace + "/" + vm.Name)
 
+		if !vm.DeletionTimestamp.IsZero() {
+			// The deletion was requested by an earlier reconcile: nothing is asked again
+			// (not the workload cluster either, which may be gone by now), only waited for.
+			logger.V(5).Info("VM is being deleted, waiting for it to go")
+
+			return ctrl.Result{RequeueAfter: deleteRequeueDelay}, nil
+		}
+
 		if (vm != &kubevirtv1.VirtualMachine{}) {
+			// Remove etcd member from workload cluster before VM deletion (control-plane only,
+			// and only when the machine goes and the cluster stays)
+			if hvScope.Cluster.DeletionTimestamp.IsZero() {
+				r.removeEtcdMemberIfControlPlane(&hvScope)
+			}
+
+			// Let Harvester delete the volumes with the VM
+			r.markVolumesForRemoval(&hvScope, vm)
+
 			// Delete VM first
 			err = hvScope.HarvesterClient.KubevirtV1().VirtualMachines(targetNS).Delete(
 				hvScope.Ctx, machineName, metav1.DeleteOptions{})
@@ -1705,7 +1805,7 @@ func (r *HarvesterMachineReconciler) ReconcileDelete(hvScope Scope) (res ctrl.Re
 
 			logger.Info("VM delete requested, requeuing to wait for termination before PVC cleanup")
 
-			return ctrl.Result{RequeueAfter: requeueDelay}, nil
+			return ctrl.Result{RequeueAfter: deleteRequeueDelay}, nil
 		}
 	}
 

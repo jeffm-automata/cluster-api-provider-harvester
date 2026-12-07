@@ -17,6 +17,19 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- **Slow deletion of a cluster, volumes deleted long after the VMs**: deleting a
+  cluster of three control plane and two worker machines took 305 s until no VM
+  and no volume was left (VMs gone after 150 s). Every delete reconcile of a
+  control plane machine first asked the workload cluster for its etcd members,
+  also after the VM deletion had been requested and when the whole cluster was
+  being deleted, without a bound, on the controller's single worker; and the
+  volumes of a machine were only deleted by a reconcile after its VM had gone.
+  Now the etcd member is removed once per machine, before the VM deletion is
+  requested, within 20 s, and not at all when the Cluster is being deleted; the
+  VM is annotated with `harvesterhci.io/removedPersistentVolumeClaims` so that
+  Harvester deletes the machine's own volumes with the VM (the deletion by name
+  after the VM has gone stays as a fallback); a VM that is being deleted is
+  looked at every 5 s instead of 10 s and nothing is asked again meanwhile.
 - **Machines stuck in Provisioning with the v1beta2 contract**: the CRDs
   declare the `cluster.x-k8s.io/v1beta2` contract, so the CAPI core (v1.13)
   reads `status.initialization.provisioned` of a HarvesterMachine. The end
